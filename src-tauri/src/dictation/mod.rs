@@ -248,6 +248,28 @@ impl Pieces {
     }
 }
 
+/// Wake the engine as soon as the key goes down, while the user speaks: it starts the helper
+/// if it isn't running and warms it after a quiet spell, so the first piece and the rest
+/// after the release don't pay for that (VRT-60: the first dictation after a start or 20
+/// minutes idle took 0.6 s instead of 0.17 s). The mic's audio waits in the channel.
+fn warm_up(engine: &InMemory) {
+    let started = Instant::now();
+    // Half a second of faint noise: never words.
+    let mut x = 1u32;
+    let noise: Vec<f32> = (0..engine::SAMPLE_RATE as usize / 2)
+        .map(|_| {
+            x = x.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            ((x >> 8) as f32 / (1u32 << 24) as f32 - 0.5) * 0.002
+        })
+        .collect();
+    let result = tauri::async_runtime::block_on(engine.transcribe_chunk(&noise));
+    eprintln!(
+        "dictation: engine ready {} ms after the press{}",
+        started.elapsed().as_millis(),
+        result.err().map(|e| format!(" ({e})")).unwrap_or_default()
+    );
+}
+
 /// Transcribe the 16 kHz audio from `rx` in pieces as it comes; returns the whole text.
 fn transcribe_pieces(
     engine: InMemory,
@@ -261,6 +283,7 @@ fn transcribe_pieces_with(
     engine: InMemory,
     rx: std::sync::mpsc::Receiver<Vec<f32>>,
 ) -> Result<String, String> {
+    warm_up(&engine);
     let mut transcriber = crate::live::ChunkedTranscriber::with_chunker(engine, pieces.chunker());
     let mut words = Vec::new();
     let error = Mutex::new(None);
@@ -844,11 +867,20 @@ mod engine_tests {
         let paths = crate::paths::AppPaths::new(data.into());
         let tmp = paths.tmp_dir();
         let manager = EngineManager::new(paths, |_| {});
-        tauri::async_runtime::block_on(manager.start()).unwrap();
         let engine = InMemory {
             engine: manager.clone(),
             dir: tmp,
         };
+        // A cold engine: the press starts it (warm_up), while the user speaks.
+        let t = Instant::now();
+        warm_up(&engine);
+        eprintln!(
+            "cold engine: started and warm {} ms after the press",
+            t.elapsed().as_millis()
+        );
+        let t = Instant::now();
+        warm_up(&engine);
+        eprintln!("warm engine: {} ms", t.elapsed().as_millis());
         let truth: serde_json::Value = serde_json::from_str(
             &std::fs::read_to_string(fixture("en-two-speakers.truth.json")).unwrap(),
         )

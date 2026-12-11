@@ -4,7 +4,7 @@ title: 'Dictation: text ready within half a second of letting go'
 status: Done
 assignee: []
 created_date: '2026-12-11T09:56:00Z'
-updated_date: '2026-12-11T10:33:00Z'
+updated_date: '2026-12-11T11:41:00Z'
 labels:
   - dictation
 dependencies: []
@@ -50,6 +50,8 @@ Measured through the real engine (ignored test dictation::engine_tests; fixtures
 - Smoke sandbox (spikes/dictation/out/sandbox) kept GNOME's old Ctrl+Shift+Space binding: run-isolated.sh got FRESH=1, and the smoke test holds the key the desktop bound.
 
 Smoke (FRESH sandbox, all checks pass): NL 11.2 s of speech -> text 8 ms after release, EN 6.5 s (one sentence, no pause) -> 495 ms; 169 Dutch characters typed into alacritty in 38 ms, complete and in order; GTK, Russian layout paste and restart still pass. The default key is now Ctrl+Alt+Space (decided with the user: consistent with Ctrl+Alt+R/M; Ctrl+Shift+R/S would take browser reload and Save As from every app). Users who already bound the key keep it until they change it with 'Change keys…'.
+
+Follow-up after the user's test of 0.1.9: the first dictation after the app started (engine not running) took 608 ms after release for 1.3 s of speech, and the first after 23 idle minutes 630 ms, against about 170 ms otherwise; the helper only started on the first request, at the release. Now warm_up() sends half a second of faint noise to the engine when the key goes down (the mic's audio waits in the channel): it starts the helper and warms it while the user speaks. Measured: cold start 392 ms after the press, warm 49-58 ms. Smoke: a short first dictation (2.5 s) ready 221 ms after release; all checks pass.
 <!-- SECTION:NOTES:END -->
 
 ## Final Summary

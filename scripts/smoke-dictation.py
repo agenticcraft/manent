@@ -277,6 +277,18 @@ try:
     s.check(any("dictate Pressed" in l for l in lines) and not any("of speech" in l or "notification" in l for l in lines),
             f"a tap does nothing: {lines}")
 
+    # The first dictation, short, with the engine not running yet: it starts on the press.
+    import wave
+    short = OUT / "en-first-2.5s.wav"
+    with wave.open(str(SPEECH["en"][0]), "rb") as src, wave.open(str(short), "wb") as dst:
+        dst.setparams(src.getparams())
+        dst.writeframes(src.readframes(int(src.getframerate() * 2.5)))
+    n = log_len()
+    hold(0.5, short)
+    ready = wait_log(n, "after release (", 60)
+    s.check(after_ms(ready, "text") <= 700 and "religion" in clipboard().lower(),
+            f"a short first dictation, engine cold: {ready}; {wait_log(n, 'engine ready', 1)}; {clipboard()!r}")
+
     # Dutch and English: transcribed in pieces while the key is held, only the rest after.
     texts = {}
     for lang, (wav, words) in SPEECH.items():
