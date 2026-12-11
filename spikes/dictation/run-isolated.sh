@@ -2,7 +2,9 @@
 # Run a probe in a headless GNOME session with its own D-Bus, runtime dir, home and portals,
 # so nothing touches the user's session, clipboard or settings. Example:
 #   spikes/dictation/run-isolated.sh python3 spikes/dictation/autopaste.py
+# FRESH=1 starts from an empty sandbox (no shortcuts or permissions GNOME kept from earlier runs).
 D=$(dirname "$(readlink -f "$0")"); W=$D/out/sandbox
+[ -n "${FRESH:-}" ] && rm -rf "$W"
 RT=/tmp/manent-dict-$UID   # Wayland socket paths are limited to 108 bytes
 mkdir -p "$W"/{home,cfg,data/applications,cache} "$RT"; chmod 700 "$RT"
 printf '[Desktop Entry]\nType=Application\nName=Dictation probe\nExec=/bin/true\nNoDisplay=true\n' > "$W/data/applications/test.manent.probe.desktop"

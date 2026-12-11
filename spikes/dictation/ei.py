@@ -49,4 +49,4 @@ class Keyboard:
         for c in codes: self.key(c, True)
         for c in reversed(codes): self.key(c, False)
 # evdev keycodes
-KEY = dict(ctrl=29, shift=42, v=47, a=30, b=48, esc=1, enter=28, tab=15, space=57)
+KEY = dict(ctrl=29, shift=42, alt=56, v=47, a=30, b=48, esc=1, enter=28, tab=15, space=57)

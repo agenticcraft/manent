@@ -1,7 +1,7 @@
 """Dictation smoke check (VRT-58): hold the shortcut, speak, release, text on the clipboard.
 
-Usage (from the repository root):
-  PIPEWIRE_RUNTIME_DIR=$XDG_RUNTIME_DIR spikes/dictation/run-isolated.sh \\
+Usage (from the repository root; FRESH=1 so GNOME binds the default key, not one it kept):
+  FRESH=1 PIPEWIRE_RUNTIME_DIR=$XDG_RUNTIME_DIR spikes/dictation/run-isolated.sh \\
     python3 scripts/smoke-dictation.py <app binary> <data dir> <screenshot dir> <engine data dir>
 
 Runs inside the headless GNOME session of spikes/dictation (its own D-Bus, clipboard, portals
@@ -14,17 +14,19 @@ with the speech fixtures; the default devices and the speakers are left alone.
 
 Checks: Settings > Shortcuts > Dictation (screenshots light and dark), turning it on (GNOME's
 dialog is accepted with the virtual keyboard), the engine-missing notice, a tap that does
-nothing, Dutch and English dictation to the clipboard, nothing heard, nothing stored, the
-block during a meeting recording, and dictation still on after a restart.
+nothing, Dutch and English dictation to the clipboard (transcribed in pieces while the key is
+held, ready within 0.7 s of the release; VRT-60), nothing heard, nothing stored, the block
+during a meeting recording, and dictation still on after a restart.
 
 Auto-paste (VRT-59): refusing GNOME's Remote Desktop dialog turns the setting off with a
 reason; accepting it (Allow Remote Interaction switched on) types into a GTK text field, after
-the user lets go of Ctrl+Shift, and leaves the clipboard alone; it types into a terminal
-(alacritty); with a Russian layout (latin letters can't be typed) the letters are pasted and
+the user lets go of Ctrl+Alt, and leaves the clipboard alone; it types a long Dutch text
+into a terminal (alacritty) in under a second; with a Russian layout (latin letters can't be typed) the letters are pasted and
 the previous clipboard text is put back; after a restart it types without asking; turning
 it off forgets the token.
 """
 import os
+import re
 import signal
 import sqlite3
 import subprocess
@@ -96,10 +98,14 @@ def clipboard():
     return r.stdout if r.returncode == 0 else ""
 
 
+# The dictation key's modifiers, as the desktop bound it (Ctrl+Alt+Space by default).
+MODS = ["ctrl", "alt"]
+
+
 def hold(seconds, wav=None, linger=0.0):
-    """Hold Ctrl+Shift+Space for `seconds`, playing `wav` into the virtual mic meanwhile; with
-    `linger`, Ctrl+Shift stay down that long after Space is let go."""
-    for k in ("ctrl", "shift", "space"):
+    """Hold the dictation key for `seconds`, playing `wav` into the virtual mic meanwhile;
+    with `linger`, its modifiers stay down that long after Space is let go."""
+    for k in (*MODS, "space"):
         kb.key(KEY[k], True)
     t0 = time.monotonic()
     player = None
@@ -112,7 +118,7 @@ def hold(seconds, wav=None, linger=0.0):
         player.wait()
     kb.key(KEY["space"], False)
     kb.pump(max(linger, 0.02))
-    for k in ("shift", "ctrl"):
+    for k in reversed(MODS):
         kb.key(KEY[k], False)
     kb.pump(0.05)
 
@@ -155,13 +161,23 @@ def target(cmd, out):
     return proc
 
 
-def paste_into(s, label, cmd, out, expect, outcome, enter=False, linger=0.0):
-    """Dictate English into the window `cmd` opens; `expect` is a word, or the whole text."""
+def after_ms(line, what):
+    """Milliseconds in a log line like 'text 120 ms after release' (`what` = 'text')."""
+    m = re.search(rf"{what} (\d+) ms after release", line or "")
+    return int(m.group(1)) if m else 10**9
+
+
+def paste_into(s, label, cmd, out, expect, outcome, enter=False, linger=0.0, lang="en"):
+    """Dictate `lang` into the window `cmd` opens; `expect` is a word, or the whole text."""
     proc = target(cmd, out)
     subprocess.run(["wl-copy", "earlier clipboard é"], check=True)
     n = log_len()
-    hold(0.5, SPEECH["en"][0], linger)
+    hold(0.5, SPEECH[lang][0], linger)
     pasted = wait_log(n, "dictation: pasted", 90)
+    delivered = wait_log(n, "delivered", 5)
+    ready = after_ms(wait_log(n, "after release (", 1), "text")
+    print(f"     typed {len(expect)} characters in {after_ms(delivered, 'delivered') - ready} ms"
+          f" (text ready {ready} ms after release)", flush=True)
     if enter:
         time.sleep(0.5)
         kb.tap(KEY["enter"])
@@ -213,7 +229,7 @@ try:
     s = Session(APP)
     s.check(bool(open_settings(s)), "Settings shows the dictation section")
     row = s.js("return document.querySelector('[data-testid=dictation-settings] kbd')?.textContent")
-    s.check(row == "Ctrl+Shift+Space", f"it shows the key: {row!r}")
+    s.check(row == "Ctrl+Alt+Space", f"it shows the key: {row!r}")
     s.check(bool(s.js("return document.querySelector('[data-testid=dictation-on]')")), "dictation is off until turned on")
     themed(s, "settings-dictation-off")
 
@@ -240,6 +256,9 @@ try:
     status = s.invoke("get_shortcuts")
     s.check(status["dictation"] and not status["enabled"], f"only dictation is bound: {status}")
     s.check([x["id"] for x in status["shortcuts"]] == ["dictate"], f"the desktop bound the key: {status['shortcuts']}")
+    bound = (status["shortcuts"] or [{}])[0].get("trigger") or ""
+    MODS[:] = [m.lower() for m in bound.split("+")[:-1]] or MODS
+    s.check(bound == "Ctrl+Alt+Space", f"the default key is Ctrl+Alt+Space: {bound!r}")
     themed(s, "settings-dictation-on")
 
     # No engine yet: dictation says so.
@@ -255,10 +274,11 @@ try:
     hold(0.1)
     time.sleep(1.5)
     lines = log_lines(n)
-    s.check(any("dictate Pressed" in l for l in lines) and not any("transcribed" in l or "notification" in l for l in lines),
+    s.check(any("dictate Pressed" in l for l in lines) and not any("of speech" in l or "notification" in l for l in lines),
             f"a tap does nothing: {lines}")
 
-    # Dutch and English.
+    # Dutch and English: transcribed in pieces while the key is held, only the rest after.
+    texts = {}
     for lang, (wav, words) in SPEECH.items():
         n = log_len()
         subprocess.run(["wl-copy", "previous"], check=True)
@@ -270,8 +290,9 @@ try:
         text = clipboard()
         s.check(bool(ready) and all(w in text.lower() for w in words),
                 f"{lang}: {time.monotonic() - t0 - took:.1f} s held, ready {took:.2f} s after release: {text!r}")
-        timing = wait_log(n, "transcribed in", 1)
-        print(f"     {timing}")
+        texts[lang] = text
+        timing = wait_log(n, "after release (", 1)
+        s.check(after_ms(timing, "text") <= 700, f"{lang}: the text is ready soon after the release: {timing}")
 
     # Silence: nothing heard.
     n = log_len()
@@ -289,7 +310,7 @@ try:
     hold(1.5, SPEECH["en"][0])
     time.sleep(2)
     lines = log_lines(n)
-    s.check(any("isn't available while recording" in l for l in lines) and not any("transcribed" in l for l in lines),
+    s.check(any("isn't available while recording" in l for l in lines) and not any("of speech" in l for l in lines),
             f"blocked during a recording: {lines}")
     s.invoke("stop_recording")
     s.invoke("delete_meeting", {"id": started["meeting_id"]})
@@ -332,15 +353,18 @@ try:
 
     gtk_out = OUT / "gtk-target.txt"
     gtk = ["python3", str(ROOT / "spikes" / "dictation" / "target.py"), str(gtk_out)]
-    # Ctrl+Shift stay down after Space: typing waits for them, or "a" would be Ctrl+Shift+A.
+    # Ctrl+Alt stay down after Space: typing waits for them, or "a" would be Ctrl+Alt+A.
     text = paste_into(s, "typed into a GTK text field", gtk, gtk_out, "moldova", "Typed", linger=1.5)
     s.check(clipboard() == "earlier clipboard é", f"and the clipboard is untouched: {clipboard()!r}")
 
-    # Terminals get typed text too: no paste key involved.
+    # Terminals get typed text too, without a paste key; a long Dutch text arrives whole.
     term_out = OUT / "terminal.txt"
-    paste_into(s, "typed into a terminal (alacritty)",
-               ["alacritty", "-e", "sh", "-c", f"cat > {term_out}"], term_out, text or "moldova",
-               "Typed", enter=True)
+    n = log_len()
+    paste_into(s, "typed into a terminal (alacritty), long Dutch text",
+               ["alacritty", "-e", "sh", "-c", f"cat > {term_out}"], term_out,
+               texts.get("nl") or "groenland", "Typed", enter=True, lang="nl")
+    typing = after_ms(wait_log(n, "delivered", 1), "delivered") - after_ms(wait_log(n, "after release (", 1), "text")
+    s.check(typing < 1000, f"and typed in {typing} ms")
 
     # A layout without latin letters: those are pasted, the rest is typed.
     s.js("const k = document.querySelector('[data-testid=paste-key]'); k.value = 'ctrl-shift-v';"

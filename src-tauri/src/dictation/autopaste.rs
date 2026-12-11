@@ -39,8 +39,17 @@ const PASTE_WAIT: Duration = Duration::from_millis(1500);
 const OWNER_WAIT: Duration = Duration::from_millis(500);
 /// How long the user gets to let go of the shortcut's modifiers (Ctrl, Shift) before typing.
 const RELEASE_WAIT: Duration = Duration::from_secs(3);
-/// Between typed characters, so apps keep up.
-const KEY_GAP: Duration = Duration::from_millis(3);
+/// Characters sent together before a short pause, so apps keep up (VRT-60).
+const KEY_BATCH: usize = 32;
+const BATCH_GAP: Duration = Duration::from_millis(2);
+
+/// Event time for EIS frames (microseconds).
+fn now_us() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_micros() as u64)
+        .unwrap_or(0)
+}
 
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
@@ -225,6 +234,23 @@ impl AutoPaste {
 
     /// Hold `mods`, press and release `key` on the focused window (evdev codes).
     fn tap(&self, mods: &[u32], key: u32) -> Result<(), String> {
+        self.tap_all(&[&Stroke {
+            key,
+            mods: mods.to_vec(),
+        }])
+    }
+
+    /// Type the characters, in batches.
+    async fn type_strokes(&self, strokes: &[&Stroke]) -> Result<(), String> {
+        for batch in strokes.chunks(KEY_BATCH) {
+            self.tap_all(batch)?;
+            tokio::time::sleep(BATCH_GAP).await;
+        }
+        Ok(())
+    }
+
+    /// Type `strokes` in one emulation sequence: one frame per press and per release.
+    fn tap_all(&self, strokes: &[&Stroke]) -> Result<(), String> {
         let device = lock(&self.shared.keyboard)
             .clone()
             .ok_or("the keyboard went away")?;
@@ -235,33 +261,20 @@ impl AutoPaste {
         let mut sequence = lock(&self.sequence);
         *sequence += 1;
         dev.start_emulating(self.connection.serial(), *sequence);
-        let now = || {
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_micros() as u64)
-                .unwrap_or(0)
-        };
-        for &k in mods.iter().chain([&key]) {
-            keyboard.key(k, ei::keyboard::KeyState::Press);
+        for stroke in strokes {
+            for &k in stroke.mods.iter().chain([&stroke.key]) {
+                keyboard.key(k, ei::keyboard::KeyState::Press);
+            }
+            dev.frame(self.connection.serial(), now_us());
+            for &k in stroke.mods.iter().chain([&stroke.key]).rev() {
+                keyboard.key(k, ei::keyboard::KeyState::Released);
+            }
+            dev.frame(self.connection.serial(), now_us());
         }
-        dev.frame(self.connection.serial(), now());
-        for &k in mods.iter().chain([&key]).rev() {
-            keyboard.key(k, ei::keyboard::KeyState::Released);
-        }
-        dev.frame(self.connection.serial(), now());
         dev.stop_emulating(self.connection.serial());
         self.context
             .flush()
             .map_err(|e| format!("Typing failed: {e}"))
-    }
-
-    /// Type the characters, one at a time.
-    async fn type_strokes(&self, strokes: &[&Stroke]) -> Result<(), String> {
-        for stroke in strokes {
-            self.tap(&stroke.mods, stroke.key)?;
-            tokio::time::sleep(KEY_GAP).await;
-        }
-        Ok(())
     }
 
     /// Paste `text` with the paste key; false when no app asked for it.

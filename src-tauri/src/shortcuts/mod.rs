@@ -65,7 +65,7 @@ impl Action {
         match self {
             Action::ToggleRecording => "CTRL+ALT+R",
             Action::MarkMoment => "CTRL+ALT+M",
-            Action::Dictate => "CTRL+SHIFT+space",
+            Action::Dictate => "CTRL+ALT+space",
         }
     }
 

@@ -165,35 +165,171 @@ impl Hold {
     }
 }
 
-/// The mic, recording into memory on its own thread.
+/// What one dictation heard.
+struct Heard {
+    /// Seconds of audio.
+    seconds: f64,
+    text: String,
+}
+
+/// The mic on its own thread, feeding a transcriber thread that transcribes the speech in
+/// pieces while the key is held (VRT-60), so after the release only the rest is left.
 struct Capture {
     stop: Arc<AtomicBool>,
-    thread: std::thread::JoinHandle<Result<Vec<f32>, String>>,
+    mic: std::thread::JoinHandle<Result<usize, String>>,
+    words: std::thread::JoinHandle<Result<String, String>>,
 }
 
 impl Capture {
-    fn start(db: Db) -> Result<Self, String> {
+    fn start(db: Db, engine: InMemory) -> Result<Self, String> {
         let stop = Arc::new(AtomicBool::new(false));
         let stopped = stop.clone();
-        let thread = std::thread::Builder::new()
-            .name("manent-dictation".into())
-            .spawn(move || capture(&db, &stopped))
+        let (tx, rx) = std::sync::mpsc::channel::<Vec<f32>>();
+        let words = std::thread::Builder::new()
+            .name("manent-dictation-words".into())
+            .spawn(move || transcribe_pieces(engine, rx))
             .map_err(|e| e.to_string())?;
-        Ok(Capture { stop, thread })
+        let mic = std::thread::Builder::new()
+            .name("manent-dictation".into())
+            .spawn(move || capture(&db, &stopped, &tx))
+            .map_err(|e| e.to_string())?;
+        Ok(Capture { stop, mic, words })
     }
 
-    /// Stop and return the audio: 16 kHz mono.
-    fn finish(self) -> Result<Vec<f32>, String> {
+    /// Stop listening and wait for the rest of the text.
+    fn finish(self) -> Result<Heard, String> {
         self.stop.store(true, Ordering::Relaxed);
-        self.thread
+        let samples = self
+            .mic
             .join()
-            .map_err(|_| "the microphone thread failed".to_string())?
+            .map_err(|_| "the microphone thread failed".to_string());
+        // The mic thread dropped its sender: the transcriber does the rest and ends.
+        let text = self
+            .words
+            .join()
+            .map_err(|_| "the transcription thread failed".to_string())?;
+        Ok(Heard {
+            seconds: samples?? as f64 / engine::SAMPLE_RATE as f64,
+            text: text?,
+        })
     }
 }
 
-/// Record the mic chosen in Settings > Sources (or the default one) until `stop`, as 16 kHz
-/// mono.
-fn capture(db: &Db, stop: &AtomicBool) -> Result<Vec<f32>, String> {
+/// The rest after the release is transcribed from this length on (shorter is a click).
+const MIN_REST: usize = engine::SAMPLE_RATE as usize / 10;
+/// How the speech is cut into pieces while the key is held (VRT-60).
+#[derive(Debug, Clone, Copy)]
+struct Pieces {
+    /// A piece ends in the first pause after `min_s`...
+    min_s: f64,
+    /// ...that is at least this long...
+    pause_ms: usize,
+    /// ...or by `max_s` at the quietest spot.
+    max_s: f64,
+}
+
+/// Measured on the NL and EN fixtures (VRT-60): cutting only in pauses of 300 ms keeps
+/// words and sentences whole (2-6 s pieces in 160 ms pauses split "wegens moord"), so the
+/// pieces are as accurate as the whole recording, and only the last sentence is left.
+const PIECES: Pieces = Pieces {
+    min_s: 3.0,
+    pause_ms: 300,
+    max_s: 12.0,
+};
+
+impl Pieces {
+    fn chunker(self) -> crate::live::Chunker {
+        let rate = engine::SAMPLE_RATE as f64;
+        crate::live::Chunker::with_bounds(
+            (self.min_s * rate) as usize,
+            (self.max_s * rate) as usize,
+            self.pause_ms,
+        )
+    }
+}
+
+/// Transcribe the 16 kHz audio from `rx` in pieces as it comes; returns the whole text.
+fn transcribe_pieces(
+    engine: InMemory,
+    rx: std::sync::mpsc::Receiver<Vec<f32>>,
+) -> Result<String, String> {
+    transcribe_pieces_with(PIECES, engine, rx)
+}
+
+fn transcribe_pieces_with(
+    pieces: Pieces,
+    engine: InMemory,
+    rx: std::sync::mpsc::Receiver<Vec<f32>>,
+) -> Result<String, String> {
+    let mut transcriber = crate::live::ChunkedTranscriber::with_chunker(engine, pieces.chunker());
+    let mut words = Vec::new();
+    let error = Mutex::new(None);
+    let mut add = |w: Vec<engine::transcript::Word>| words.extend(w);
+    let on_error = |e: String| {
+        lock(&error).get_or_insert(e);
+    };
+    for pcm in rx {
+        transcriber.push(&pcm, &mut add, &on_error);
+    }
+    transcriber.finish(MIN_REST, &mut add, &on_error);
+    if let Some(e) = lock(&error).take()
+        && words.is_empty()
+    {
+        return Err(e);
+    }
+    Ok(words
+        .iter()
+        .map(|w| w.text.as_str())
+        .collect::<Vec<_>>()
+        .join(" "))
+}
+
+/// The engine, with the audio of each piece in a WAV file in the user's runtime directory,
+/// which is RAM, removed straight after (the meeting chunks use the data folder).
+#[derive(Clone)]
+struct InMemory {
+    engine: EngineManager,
+    dir: PathBuf,
+}
+
+impl Engine for InMemory {
+    async fn transcribe_chunk(&self, samples: &[f32]) -> Result<engine::Transcript, String> {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        std::fs::create_dir_all(&self.dir).map_err(|e| e.to_string())?;
+        let wav = self.dir.join(format!(
+            "manent-dictation-{}-{}.wav",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        engine::write_wav(&wav, samples)?;
+        let result = self.engine.transcribe_words(&wav).await;
+        let _ = std::fs::remove_file(&wav);
+        result
+    }
+
+    async fn transcribe_file(
+        &self,
+        wav: &std::path::Path,
+    ) -> Result<engine::FileTranscript, String> {
+        self.engine.transcribe_file(wav).await
+    }
+
+    async fn transcribe_words(&self, wav: &std::path::Path) -> Result<engine::Transcript, String> {
+        self.engine.transcribe_words(wav).await
+    }
+
+    async fn speaker_profiles(&self, wav: &std::path::Path) -> Result<engine::Diarization, String> {
+        self.engine.speaker_profiles(wav).await
+    }
+}
+
+/// Record the mic chosen in Settings > Sources (or the default one) until `stop`, sending
+/// 16 kHz mono to `tx`. Returns the number of samples.
+fn capture(
+    db: &Db,
+    stop: &AtomicBool,
+    tx: &std::sync::mpsc::Sender<Vec<f32>>,
+) -> Result<usize, String> {
     let configured: Option<Vec<String>> =
         tauri::async_runtime::block_on(db.get_setting(SOURCES_SETTING))
             .ok()
@@ -213,22 +349,32 @@ fn capture(db: &Db, stop: &AtomicBool) -> Result<Vec<f32>, String> {
     source.start().map_err(|e| e.to_string())?;
     let mut resampler =
         audio::resample::StreamResampler::new(format.sample_rate, engine::SAMPLE_RATE);
-    let (mut raw, mut mono, mut out) = (Vec::new(), Vec::new(), Vec::new());
-    let mut drain = |ring: &mut audio::RingReader, out: &mut Vec<f32>| {
+    let (mut raw, mut mono) = (Vec::new(), Vec::new());
+    let mut total = 0;
+    let mut send = |out: Vec<f32>| {
+        total += out.len();
+        if !out.is_empty() {
+            let _ = tx.send(out);
+        }
+    };
+    let mut drain = |ring: &mut audio::RingReader| {
+        let mut out = Vec::new();
         ring.drain_into(&mut raw);
         downmix(&raw, format.channels, &mut mono);
-        resampler.process(&mono, out);
+        resampler.process(&mono, &mut out);
         raw.clear();
         mono.clear();
+        out
     };
     while !stop.load(Ordering::Relaxed) {
         std::thread::sleep(POLL);
-        drain(&mut ring, &mut out);
+        send(drain(&mut ring));
     }
     let _ = source.stop();
-    drain(&mut ring, &mut out);
+    let mut out = drain(&mut ring);
     resampler.finish(&mut out);
-    Ok(out)
+    send(out);
+    Ok(total)
 }
 
 /// Dictation's state (managed).
@@ -281,7 +427,11 @@ pub fn pressed(app: &AppHandle) {
         );
         return;
     }
-    match Capture::start(app.state::<Db>().inner().clone()) {
+    let engine = InMemory {
+        engine: app.state::<EngineManager>().inner().clone(),
+        dir: runtime_dir(app),
+    };
+    match Capture::start(app.state::<Db>().inner().clone(), engine) {
         Ok(c) => *lock(&state.capture) = Some(c),
         Err(e) => {
             lock(&state.hold).abort();
@@ -318,25 +468,38 @@ pub fn released(app: &AppHandle) {
     }
 }
 
-/// Stop listening, transcribe, and paste the text or put it on the clipboard.
+/// Stop listening, wait for the rest of the text, and type it or put it on the clipboard.
 fn finish(app: AppHandle) {
+    let released = Instant::now();
     tauri::async_runtime::spawn(async move {
         let capture = lock(&app.state::<Dictation>().capture).take();
         crate::tray::set_dictating(&app, false);
-        let result = match capture {
+        let heard = match capture {
             Some(c) => match tauri::async_runtime::spawn_blocking(move || c.finish()).await {
                 Ok(r) => r,
                 Err(e) => Err(e.to_string()),
             },
             None => Err("the microphone wasn't recording".into()),
         };
-        let text = match result {
-            Ok(samples) => transcribe(&app, &samples).await,
-            Err(e) => Err(e),
-        };
-        match text {
-            Ok(Some(text)) => deliver(&app, &text).await,
-            Ok(None) => notify("Nothing was heard", "Hold the key while you speak."),
+        match heard {
+            Ok(heard) => {
+                let text = heard.text.trim().to_string();
+                eprintln!(
+                    "dictation: {:.1} s of speech, text {} ms after release ({} characters)",
+                    heard.seconds,
+                    released.elapsed().as_millis(),
+                    text.chars().count()
+                );
+                if text.is_empty() {
+                    notify("Nothing was heard", "Hold the key while you speak.");
+                } else {
+                    deliver(&app, &text).await;
+                    eprintln!(
+                        "dictation: delivered {} ms after release",
+                        released.elapsed().as_millis()
+                    );
+                }
+            }
             Err(e) => notify("Dictation failed", &e),
         }
         lock(&app.state::<Dictation>().hold).done();
@@ -399,37 +562,11 @@ pub enum Pasted {
 }
 
 /// Where the audio goes for the engine: the runtime directory is in memory (tmpfs).
-fn wav_path(app: &AppHandle) -> PathBuf {
-    static NEXT: AtomicU64 = AtomicU64::new(0);
-    let dir = std::env::var_os("XDG_RUNTIME_DIR")
+fn runtime_dir(app: &AppHandle) -> PathBuf {
+    std::env::var_os("XDG_RUNTIME_DIR")
         .map(PathBuf::from)
         .filter(|d| d.is_dir())
-        .unwrap_or_else(|| app.state::<crate::paths::AppPaths>().tmp_dir());
-    dir.join(format!(
-        "manent-dictation-{}-{}.wav",
-        std::process::id(),
-        NEXT.fetch_add(1, Ordering::Relaxed)
-    ))
-}
-
-async fn transcribe(app: &AppHandle, samples: &[f32]) -> Result<Option<String>, String> {
-    let started = Instant::now();
-    let wav = wav_path(app);
-    if let Some(dir) = wav.parent() {
-        std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
-    }
-    engine::write_wav(&wav, samples)?;
-    let engine = app.state::<EngineManager>().inner().clone();
-    let result = engine.transcribe_words(&wav).await;
-    let _ = std::fs::remove_file(&wav);
-    let text = result?.text.trim().to_string();
-    eprintln!(
-        "dictation: {:.1} s of speech transcribed in {} ms ({} characters)",
-        samples.len() as f64 / engine::SAMPLE_RATE as f64,
-        started.elapsed().as_millis(),
-        text.chars().count()
-    );
-    Ok((!text.is_empty()).then_some(text))
+        .unwrap_or_else(|| app.state::<crate::paths::AppPaths>().tmp_dir())
 }
 
 impl Dictation {
@@ -651,5 +788,136 @@ mod tests {
         let p = preview(&long);
         assert!(p.ends_with('…'));
         assert!(p.chars().count() <= 121);
+    }
+}
+
+/// Dictation in pieces against the whole recording through the real engine (VRT-60):
+/// `MANENT_TEST_ENGINE_DATA=<data dir> cargo test --lib -- --ignored dictation::engine_tests --nocapture`
+#[cfg(test)]
+mod engine_tests {
+    use super::*;
+    use std::path::Path;
+
+    fn fixture(name: &str) -> PathBuf {
+        Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures")
+            .join(name)
+    }
+
+    fn read_wav(path: &Path) -> Vec<f32> {
+        hound::WavReader::open(path)
+            .unwrap()
+            .samples::<i16>()
+            .map(|s| s.unwrap() as f32 / 32768.0)
+            .collect()
+    }
+
+    fn norm(text: &str) -> Vec<String> {
+        text.to_lowercase()
+            .split(|c: char| !c.is_alphanumeric() && c != '\'')
+            .filter(|w| !w.is_empty())
+            .map(str::to_string)
+            .collect()
+    }
+
+    fn wer(reference: &str, hypothesis: &str) -> f64 {
+        let (r, h) = (norm(reference), norm(hypothesis));
+        let mut d: Vec<usize> = (0..=h.len()).collect();
+        for (i, rw) in r.iter().enumerate() {
+            let mut prev = d[0];
+            d[0] = i + 1;
+            for (j, hw) in h.iter().enumerate() {
+                let cur = (d[j + 1] + 1)
+                    .min(d[j] + 1)
+                    .min(prev + usize::from(rw != hw));
+                prev = d[j + 1];
+                d[j + 1] = cur;
+            }
+        }
+        d[h.len()] as f64 / r.len().max(1) as f64
+    }
+
+    #[test]
+    #[ignore = "needs the downloaded engine and model"]
+    fn pieces_are_as_good_as_the_whole_and_leave_little_after_the_release() {
+        let data = std::env::var_os("MANENT_TEST_ENGINE_DATA").expect("MANENT_TEST_ENGINE_DATA");
+        let paths = crate::paths::AppPaths::new(data.into());
+        let tmp = paths.tmp_dir();
+        let manager = EngineManager::new(paths, |_| {});
+        tauri::async_runtime::block_on(manager.start()).unwrap();
+        let engine = InMemory {
+            engine: manager.clone(),
+            dir: tmp,
+        };
+        let truth: serde_json::Value = serde_json::from_str(
+            &std::fs::read_to_string(fixture("en-two-speakers.truth.json")).unwrap(),
+        )
+        .unwrap();
+        let two = truth["segments"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|s| s["text"].as_str().unwrap())
+            .collect::<Vec<_>>()
+            .join(" ");
+        let cases = [
+            ("nl-fleurs-1784.wav", "groenland had nog weinig inwoners volgens noorse sagen werd erik de rode uit ijsland verbannen wegens moord vond groenland op weg naar het westen en gaf het zijn naam".to_string()),
+            ("en-fleurs-1652.wav", "the major religion in moldova is orthodox christian".to_string()),
+            ("en-two-speakers.wav", two),
+        ];
+        let configs: Vec<Pieces> = match std::env::var("PIECES") {
+            // "min,pause,max;..." to compare settings
+            Ok(v) => v
+                .split(';')
+                .map(|c| {
+                    let p: Vec<f64> = c.split(',').map(|x| x.parse().unwrap()).collect();
+                    Pieces {
+                        min_s: p[0],
+                        pause_ms: p[1] as usize,
+                        max_s: p[2],
+                    }
+                })
+                .collect(),
+            Err(_) => vec![PIECES],
+        };
+        for pieces in configs {
+            eprintln!("{pieces:?}");
+            for (file, reference) in &cases {
+                let audio = read_wav(&fixture(file));
+                // Today: everything after the release.
+                let t = Instant::now();
+                let whole = tauri::async_runtime::block_on(engine.transcribe_chunk(&audio))
+                    .unwrap()
+                    .text;
+                let whole_ms = t.elapsed().as_millis();
+                // Pieces: fed as the mic does (20 ms blocks); only finish() is after the release.
+                let (tx, rx) = std::sync::mpsc::channel();
+                let worker = {
+                    let engine = engine.clone();
+                    std::thread::spawn(move || transcribe_pieces_with(pieces, engine, rx))
+                };
+                let started = Instant::now();
+                for block in audio.chunks(engine::SAMPLE_RATE as usize / 50) {
+                    tx.send(block.to_vec()).unwrap();
+                }
+                // Real time: the release comes when the speech is over.
+                let speech =
+                    Duration::from_secs_f64(audio.len() as f64 / engine::SAMPLE_RATE as f64);
+                std::thread::sleep(speech.saturating_sub(started.elapsed()));
+                let released = Instant::now();
+                drop(tx);
+                let text = worker.join().unwrap().unwrap();
+                let after_ms = released.elapsed().as_millis();
+                let (w_whole, w_pieces) = (wer(reference, &whole), wer(reference, &text));
+                eprintln!(
+                    "  {file}: {:.1} s; whole {whole_ms} ms after release, WER {w_whole:.3}; pieces {after_ms} ms after release, WER {w_pieces:.3}\n    whole:  {whole}\n    pieces: {text}",
+                    speech.as_secs_f64()
+                );
+                if std::env::var("PIECES").is_err() {
+                    assert!(w_pieces <= w_whole + 0.02, "{file}: pieces lose words");
+                    assert!(after_ms < 700, "{file}: {after_ms} ms after the release");
+                }
+            }
+        }
     }
 }

@@ -67,9 +67,14 @@ pub struct Chunker {
     energies: Vec<f32>,
     /// Frames before this index were already checked for a pause.
     checked: usize,
-    /// Length bounds of the next chunk (MIN_CHUNK..MAX_CHUNK unless extended).
+    /// Length bounds of the next chunk (min..max unless extended).
     lo: usize,
     hi: usize,
+    /// The usual bounds: MIN_CHUNK..MAX_CHUNK for captions.
+    min: usize,
+    max: usize,
+    /// Quiet frames in a row that make a pause (PAUSE_FRAMES for captions).
+    pause: usize,
 }
 
 impl Default for Chunker {
@@ -81,11 +86,26 @@ impl Default for Chunker {
             checked: 0,
             lo: MIN_CHUNK,
             hi: MAX_CHUNK,
+            min: MIN_CHUNK,
+            max: MAX_CHUNK,
+            pause: PAUSE_FRAMES,
         }
     }
 }
 
 impl Chunker {
+    /// Chunks of `min`..`max` samples instead of 4-8 s, cut in pauses of `pause_ms`.
+    pub fn with_bounds(min: usize, max: usize, pause_ms: usize) -> Self {
+        Self {
+            lo: min,
+            hi: max,
+            min,
+            max,
+            pause: (pause_ms * 50 / 1000).max(1),
+            ..Self::default()
+        }
+    }
+
     pub fn push(&mut self, samples: &[f32]) -> Vec<Chunk> {
         self.buf.extend_from_slice(samples);
         let mut out = Vec::new();
@@ -108,9 +128,10 @@ impl Chunker {
 
     /// The middle of the first pause that lies between the chunk's length bounds.
     fn first_pause(&mut self) -> Option<usize> {
-        // Frame k completes a pause of frames k+1-PAUSE_FRAMES..=k, cut in its middle.
-        let cut_at = |k: usize| (k + 1) * FRAME - PAUSE_FRAMES * FRAME / 2;
-        let first = (self.lo + PAUSE_FRAMES * FRAME / 2) / FRAME - 1;
+        // Frame k completes a pause of frames k+1-pause..=k, cut in its middle.
+        let pause = self.pause;
+        let cut_at = |k: usize| (k + 1) * FRAME - pause * FRAME / 2;
+        let first = (self.lo + pause * FRAME / 2) / FRAME - 1;
         let from = self.checked.max(first);
         self.checked = self.energies.len();
         if from >= self.energies.len() {
@@ -122,14 +143,14 @@ impl Chunker {
         let quiet = |k: usize| self.energies[k] <= quiet_below;
         (from..self.energies.len())
             .take_while(|&k| cut_at(k) <= self.hi)
-            .find(|&k| (k + 1 - PAUSE_FRAMES..=k).all(quiet))
+            .find(|&k| k + 1 >= pause && (k + 1 - pause..=k).all(quiet))
             .map(cut_at)
     }
 
-    /// The rest, at the end of the recording.
-    pub fn finish(mut self) -> Option<Chunk> {
+    /// The rest, when it is at least `min_tail` samples (and not empty).
+    pub fn finish_from(mut self, min_tail: usize) -> Option<Chunk> {
         let n = self.buf.len();
-        (n >= MIN_TAIL).then(|| self.take(n, true))
+        (n > 0 && n >= min_tail).then(|| self.take(n, true))
     }
 
     /// Put the end of `chunk` (from sample `from` on) back in front of the buffered audio,
@@ -165,8 +186,8 @@ impl Chunker {
         self.start += n as u64;
         self.energies.clear();
         self.checked = 0;
-        self.lo = MIN_CHUNK;
-        self.hi = MAX_CHUNK;
+        self.lo = self.min;
+        self.hi = self.max;
         chunk
     }
 }
@@ -281,6 +302,111 @@ pub struct Caption {
     pub words: Vec<Word>,
 }
 
+/// Transcribes a 16 kHz stream chunk by chunk while it comes in: cut at pauses (Chunker), a
+/// word cut in two at a forced cut redone with the next chunk, a chunk with sound but no
+/// words retried as part of a longer one. Used by live captions and by dictation (VRT-60).
+pub struct ChunkedTranscriber<E> {
+    engine: E,
+    chunker: Chunker,
+}
+
+impl<E: Engine> ChunkedTranscriber<E> {
+    pub fn new(engine: E) -> Self {
+        Self::with_chunker(engine, Chunker::default())
+    }
+
+    pub fn with_chunker(engine: E, chunker: Chunker) -> Self {
+        Self { engine, chunker }
+    }
+
+    /// Add audio; every chunk it completes is transcribed now. `on_words` gets each chunk's
+    /// words in stream time (milliseconds from the start of the stream), never empty.
+    pub fn push(
+        &mut self,
+        pcm: &[f32],
+        on_words: &mut impl FnMut(Vec<Word>),
+        on_error: &impl Fn(String),
+    ) {
+        let chunks = self.chunker.push(pcm);
+        let last = chunks.len().saturating_sub(1);
+        for (i, chunk) in chunks.iter().enumerate() {
+            // Only the newest chunk can be redone (the buffer follows it).
+            match self.transcribe(chunk, on_words, on_error) {
+                Some(Redo::From(from)) if i == last => self.chunker.rewind(chunk, from),
+                Some(Redo::Extend) if i == last => {
+                    self.chunker.extend(chunk);
+                }
+                _ => {}
+            }
+        }
+    }
+
+    /// The stream ended: transcribe the rest when it is at least `min_tail` samples long.
+    pub fn finish(
+        self,
+        min_tail: usize,
+        on_words: &mut impl FnMut(Vec<Word>),
+        on_error: &impl Fn(String),
+    ) {
+        let Self { engine, chunker } = self;
+        if let Some(chunk) = chunker.finish_from(min_tail) {
+            let this = Self {
+                engine,
+                chunker: Chunker::default(),
+            };
+            this.transcribe(&chunk, on_words, on_error);
+        }
+    }
+
+    /// Transcribe a chunk; returns what the chunker should redo, if anything.
+    fn transcribe(
+        &self,
+        chunk: &Chunk,
+        on_words: &mut impl FnMut(Vec<Word>),
+        on_error: &impl Fn(String),
+    ) -> Option<Redo> {
+        if levels::measure(&chunk.samples).rms_db < SILENCE_DB {
+            return None;
+        }
+        let t = match tauri::async_runtime::block_on(self.engine.transcribe_chunk(&chunk.samples)) {
+            Ok(t) => t,
+            Err(e) => {
+                on_error(e);
+                return None;
+            }
+        };
+        let mut words = t.words;
+        if words.is_empty() {
+            // Sound but no words: try again as part of a longer chunk.
+            return Some(Redo::Extend);
+        }
+        let mut rewind = None;
+        if !chunk.at_pause {
+            let len_ms = (chunk.samples.len() * 1000 / RATE) as u32;
+            if let Some(i) = words.iter().position(|w| w.end_ms + REDO_TAIL_MS > len_ms)
+                && i > 0
+            {
+                // Redo from just after the last kept word.
+                let from_ms = words[i - 1]
+                    .end_ms
+                    .max(words[i].start_ms.saturating_sub(100));
+                rewind = Some(Redo::From(from_ms as usize * RATE / 1000));
+                words.truncate(i);
+            }
+        }
+        if words.is_empty() {
+            return rewind;
+        }
+        let offset = chunk.start_ms();
+        for w in &mut words {
+            w.start_ms += offset;
+            w.end_ms += offset;
+        }
+        on_words(words);
+        rewind
+    }
+}
+
 /// Start a caption worker for one track and return the feed the recorder writes into.
 /// The worker ends after the feed closes (the recording stopped) and its last chunk is done.
 /// Engine errors go to `on_error`; they never affect the recording.
@@ -297,75 +423,23 @@ pub fn spawn<E: Engine + Send + 'static>(
     let name = format!("manent-captions-{}", track.track_id);
     let handle = std::thread::Builder::new().name(name).spawn(move || {
         let mut resampler = StreamResampler::new(sample_rate, SAMPLE_RATE);
-        let mut chunker = Chunker::default();
+        let mut transcriber = ChunkedTranscriber::new(engine);
         let (mut mono, mut pcm) = (Vec::new(), Vec::new());
-        // Transcribe a chunk; returns what the chunker should redo, if anything.
-        let transcribe = |chunk: &Chunk| -> Option<Redo> {
-            if levels::measure(&chunk.samples).rms_db < SILENCE_DB {
-                return None;
-            }
-            let t = match tauri::async_runtime::block_on(engine.transcribe_chunk(&chunk.samples)) {
-                Ok(t) => t,
-                Err(e) => {
-                    on_error(e);
-                    return None;
-                }
-            };
-            let mut words = t.words;
-            if words.is_empty() {
-                // Sound but no words: try again as part of a longer chunk.
-                return Some(Redo::Extend);
-            }
-            let mut rewind = None;
-            if !chunk.at_pause {
-                let len_ms = (chunk.samples.len() * 1000 / RATE) as u32;
-                if let Some(i) = words.iter().position(|w| w.end_ms + REDO_TAIL_MS > len_ms)
-                    && i > 0
-                {
-                    // Redo from just after the last kept word.
-                    let from_ms = words[i - 1]
-                        .end_ms
-                        .max(words[i].start_ms.saturating_sub(100));
-                    rewind = Some(Redo::From(from_ms as usize * RATE / 1000));
-                    words.truncate(i);
-                }
-            }
-            if words.is_empty() {
-                return rewind;
-            }
-            let offset = chunk.start_ms();
-            for w in &mut words {
-                w.start_ms += offset;
-                w.end_ms += offset;
-            }
+        let mut caption = |words: Vec<Word>| {
             on_caption(Caption {
                 meeting_id: track.meeting_id,
                 track_id: track.track_id,
                 source_id: track.source_id.clone(),
                 kind: track.kind,
                 start_ms: words[0].start_ms,
-                end_ms: words.iter().map(|w| w.end_ms).max().unwrap_or(offset),
+                end_ms: words.iter().map(|w| w.end_ms).max().unwrap_or(0),
                 text: words
                     .iter()
                     .map(|w| w.text.as_str())
                     .collect::<Vec<_>>()
                     .join(" "),
                 words,
-            });
-            rewind
-        };
-        let handle_all = |chunker: &mut Chunker, chunks: Vec<Chunk>| {
-            let last = chunks.len().saturating_sub(1);
-            for (i, chunk) in chunks.iter().enumerate() {
-                // Only the newest chunk can be redone (the buffer follows it).
-                match transcribe(chunk) {
-                    Some(Redo::From(from)) if i == last => chunker.rewind(chunk, from),
-                    Some(Redo::Extend) if i == last => {
-                        chunker.extend(chunk);
-                    }
-                    _ => {}
-                }
-            }
+            })
         };
         for block in rx {
             mono.clear();
@@ -373,18 +447,14 @@ pub fn spawn<E: Engine + Send + 'static>(
             pcm.clear();
             resampler.process(&mono, &mut pcm);
             history.lock().unwrap_or_else(|e| e.into_inner()).push(&pcm);
-            let chunks = chunker.push(&pcm);
-            handle_all(&mut chunker, chunks);
+            transcriber.push(&pcm, &mut caption, &on_error);
         }
         // The recording stopped: flush the resampler and the last chunk.
         pcm.clear();
         resampler.finish(&mut pcm);
         history.lock().unwrap_or_else(|e| e.into_inner()).push(&pcm);
-        let chunks = chunker.push(&pcm);
-        handle_all(&mut chunker, chunks);
-        if let Some(chunk) = chunker.finish() {
-            transcribe(&chunk);
-        }
+        transcriber.push(&pcm, &mut caption, &on_error);
+        transcriber.finish(MIN_TAIL, &mut caption, &on_error);
     })?;
     Ok((tx, handle))
 }
@@ -440,7 +510,7 @@ mod tests {
         );
         let rest = chunker.push(&audio[pushed..]);
         assert!(rest.is_empty(), "the next chunk needs 4 s first");
-        let tail = chunker.finish().unwrap();
+        let tail = chunker.finish_from(MIN_TAIL).unwrap();
         assert_eq!(tail.start, cut as u64, "chunks are contiguous");
         assert_eq!(cut + tail.samples.len(), audio.len(), "nothing lost");
     }
@@ -486,7 +556,7 @@ mod tests {
     fn a_short_tail_is_dropped_and_a_dc_offset_is_not_sound() {
         let mut chunker = Chunker::default();
         assert!(chunker.push(&vec![0.1; MIN_TAIL - 1]).is_empty());
-        assert!(chunker.finish().is_none());
+        assert!(chunker.finish_from(MIN_TAIL).is_none());
         // A constant offset with a short burst of noise: the cut avoids the burst.
         let mut audio = vec![0.3f32; 9 * RATE];
         let burst = noise_with_gaps(FRAME * 4, &[]);
@@ -567,6 +637,43 @@ mod tests {
         async fn transcribe_words(&self, _: &Path) -> Result<Transcript, String> {
             unreachable!()
         }
+    }
+
+    #[test]
+    fn pieces_are_transcribed_while_audio_comes_in_and_a_short_rest_at_the_end() {
+        let engine = FakeEngine {
+            calls: Arc::default(),
+            fail: false,
+            tail: false,
+        };
+        let calls = engine.calls.clone();
+        let mut t = ChunkedTranscriber::new(engine);
+        let mut got: Vec<(String, u32)> = Vec::new();
+        let mut add = |w: Vec<Word>| got.extend(w.into_iter().map(|w| (w.text, w.start_ms)));
+        // 5 s of sound with a pause at 4.5 s, then 0.2 s more.
+        let audio = noise_with_gaps(
+            5 * RATE + RATE / 5,
+            &[(4 * RATE + RATE / 2, 4 * RATE + RATE / 2 + 10 * FRAME)],
+        );
+        t.push(&audio[..5 * RATE], &mut add, &|e| panic!("{e}"));
+        assert_eq!(
+            calls.lock().unwrap().len(),
+            1,
+            "the first piece is done before the end"
+        );
+        t.push(&audio[5 * RATE..], &mut add, &|e| panic!("{e}"));
+        t.finish(RATE / 10, &mut add, &|e| panic!("{e}"));
+        assert_eq!(
+            calls.lock().unwrap().len(),
+            2,
+            "the short rest is transcribed too"
+        );
+        assert_eq!(got.len(), 2);
+        assert_eq!(got[0].1, 100);
+        assert!(
+            got[1].1 > 4500,
+            "the rest's words are in stream time: {got:?}"
+        );
     }
 
     fn track() -> TrackRef {
@@ -729,7 +836,7 @@ mod tests {
         assert!(!chunk.at_pause);
         let len = chunk.samples.len();
         chunker.rewind(&chunk, len - RATE);
-        let tail = chunker.finish().unwrap();
+        let tail = chunker.finish_from(MIN_TAIL).unwrap();
         assert_eq!(tail.start, (len - RATE) as u64);
         assert_eq!(tail.samples, audio[len - RATE..]);
     }

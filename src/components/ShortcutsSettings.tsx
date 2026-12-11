@@ -18,7 +18,7 @@ const RECORDING: readonly ShortcutView[] = [
 const DICTATE: ShortcutView = {
   id: "dictate",
   description: "Hold to dictate",
-  trigger: "Ctrl+Shift+Space",
+  trigger: "Ctrl+Alt+Space",
 };
 
 type Group = "recording" | "dictation";
